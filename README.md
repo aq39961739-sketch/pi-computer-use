@@ -26,11 +26,24 @@
 
 ## 安装
 
+### 方式一：双击安装包（推荐）
+
+下载 `PiComputerUse-Setup-2.0.14.exe`（约 52 MB）。安装器内含便携 Python、全部 Python 依赖和扩展源码，**不需要本机安装 Python**。双击后：
+
+1. 默认安装到 `%LOCALAPPDATA%\PiComputerUse\extension`，也可以点「浏览...」改用其他固定目录。
+2. 默认勾选「同时安装专用浏览器 Chromium（约 200 MB，首次使用 `computer_browser` 时需要）」。只做桌面操作可取消勾选。
+3. 点击「安装」，安装器会解压运行时、检查依赖、把扩展登记到 `%USERPROFILE%\.pi\agent\settings.json`（Pi Web 使用的配置），并验证后端能正常启动。
+4. 安装完成后在 Pi Web 里执行 `/reload`（或重启 Pi Web），运行 `/computer status` 确认版本 2.0.14、`missing` 为空，再运行 `/computer panel`。
+
+安装只写入当前用户目录和 Pi 配置，不需要管理员权限，也不会改动 Pi Web 的程序文件。
+
+### 方式二：从源码安装（开发者）
+
 Windows 10/11 x64（推荐 11）、Pi、64 位 Python 3.10–3.12（推荐 3.12，包含 Tcl/Tk）。首次安装需要联网。解压到固定目录，不要直接在压缩包里启动。**不要同时启用旧版或其他注册 `computer_*` 同名工具的插件。**
 
 1. 双击 `setup.cmd`。它在当前目录创建 `.venv`，安装 Python 依赖。标准路径有 Chrome 就用 Chrome；否则安装 Playwright Chromium。默认不改 Pi 配置。若只做桌面操作，可在 PowerShell 中运行 `./setup.ps1 -DesktopOnly` 跳过浏览器二进制下载。
 2. 用 Pi CLI 临时单独加载：在目录中执行 `pi -ne -e .`。通过后可执行 `pi install .` 注册本地目录；不要再移动该目录。Pi Web 等宿主没有 `pi` 命令时，用宿主的本地扩展加载功能选择 `src/computer-use.ts`，重启或重载扩展。不要覆盖宿主自带文件。
-3. 在 Pi 里运行 `/computer status`，确认版本 2.0.13、`missing` 为空，再运行 `/computer panel`。浏览器是否可启动以实际 `open` 为准。`status` 不会打开 Chrome。
+3. 在 Pi 里运行 `/computer status`，确认版本 2.0.14、`missing` 为空，再运行 `/computer panel`。浏览器是否可启动以实际 `open` 为准。`status` 不会打开 Chrome。
 
 PowerShell 禁止执行本地脚本时，不必改系统策略；在项目目录的命令行手动执行：
 
@@ -42,7 +55,7 @@ python -m venv .venv
 pi -ne -e .
 ```
 
-自定义解释器：`PI_COMPUTER_USE_PYTHON` 指向 python.exe。默认依次寻找本地 `.venv`、`~/.pi/agent/computer-use/venv-v2` 和 PATH 的 python。2.0 始终使用包内后端，不再优先运行用户目录里过期的 `gui.py`。Pi 与 Python 必须在同一个可交互的本机用户会话中。
+自定义解释器：`PI_COMPUTER_USE_PYTHON` 指向 python.exe。默认依次寻找本地 `.venv`、包内 `runtime/python`、`~/.pi/agent/computer-use/venv-v2` 和 PATH 的 python。2.0 始终使用包内后端，不再优先运行用户目录里过期的 `gui.py`。Pi 与 Python 必须在同一个可交互的本机用户会话中。
 
 ## 第一次体验
 

@@ -1154,7 +1154,7 @@ def cmd_info(_a):
     m = screen_metrics()
     wins = enum_windows()
     fg = [w for w in wins if w["focused"]]
-    return {'ok':not missing,'version':'2.0.13','python':sys.version.split()[0],'missing':missing,
+    return {'ok':not missing,'version':'2.0.14','python':sys.version.split()[0],'missing':missing,
             'browser':browser_channel() or 'playwright-chromium','screen':m,'dpi_scale':dpi_scale(),
             'cursor':list(cursor_pos()), 'foreground_hwnd':fg[0]['hwnd'] if fg else None,
             "windows": len(wins)}
@@ -1645,4 +1645,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 

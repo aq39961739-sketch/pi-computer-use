@@ -8,8 +8,9 @@ import { randomUUID } from 'node:crypto';
 
 const dir = dirname(fileURLToPath(import.meta.url));
 const local = join(dir, '..', '.venv', 'Scripts', 'python.exe');
+const runtime = join(dir, '..', 'runtime', 'python', 'python.exe');
 const shared = join(homedir(), '.pi', 'agent', 'computer-use', 'venv-v2', 'Scripts', 'python.exe');
-const python = process.env.PI_COMPUTER_USE_PYTHON || [local, shared].find(p => existsSync(p)) || 'python';
+const python = process.env.PI_COMPUTER_USE_PYTHON || [local, runtime, shared].find(p => existsSync(p)) || 'python';
 type State = 'running' | 'paused' | 'stopped' | 'idle' | 'confirming';
 export type Shot = { path?:string; data: string; mimeType?: string; note?: string };
 export type Result = { ok: boolean; error?: string; text?: string; screenshot?: Shot; [k: string]: unknown };
