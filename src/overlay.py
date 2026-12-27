@@ -9,10 +9,13 @@ take focus, and are excluded from our own screenshots.
 Windows:
   frame  - full screen: 2px cyan->violet gradient border with soft inner glow
   pill   - top center: dark glass pill, pulsing dot + label
-  cursor - 96px sprite: amber ring with halo + center dot, follows the pointer
+  cursor - 96px sprite: transparent ring with halo, follows the pointer
 
 Protocol (JSON lines on stdin):
   {"cmd":"show","ms":4000,"cfg":{...}}
+  {"cmd":"intent","text":"Opening settings"}
+  {"cmd":"click","x":300,"y":200}
+  {"cmd":"target","rect":[250,180,100,40]}
   {"cmd":"hide"}
   {"cmd":"quit"}
 
@@ -21,6 +24,7 @@ Preview (no screen needed): python overlay.py --preview [out.png]
 
 import ctypes
 import ctypes.wintypes as wt
+from functools import lru_cache
 import json
 import math
 import os
@@ -33,6 +37,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 try:
+    sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
 except Exception:
     pass
@@ -88,8 +93,24 @@ user32.UpdateLayeredWindow.argtypes = [
     ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wt.POINT), ctypes.POINTER(wt.SIZE),
     ctypes.c_void_p, ctypes.POINTER(wt.POINT), wt.DWORD, ctypes.POINTER(BLENDFUNCTION), wt.DWORD,
 ]
-user32.GetParent.restype = ctypes.c_void_p
-user32.GetParent.argtypes = [ctypes.c_void_p]
+user32.CreateWindowExW.restype = wt.HWND
+user32.CreateWindowExW.argtypes = [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID]
+user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+user32.DestroyWindow.argtypes = [wt.HWND]
+user32.IsWindow.argtypes = [wt.HWND]
+
+
+def pump_messages():
+    msg = wt.MSG()
+    for _ in range(128):
+        if not user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+            break
+        if msg.message in (0x10, 0x12):  # WM_CLOSE / WM_QUIT
+            return False
+        user32.TranslateMessage(ctypes.byref(msg))
+        user32.DispatchMessageW(ctypes.byref(msg))
+    return True
 
 
 def to_premul_bgra(img: Image.Image) -> bytes:
@@ -101,22 +122,15 @@ def to_premul_bgra(img: Image.Image) -> bytes:
 
 
 class LayeredImageWindow:
-    """tkinter toplevel used as a click-through layered canvas (UpdateLayeredWindow)."""
+    """Native, initially hidden. Never map an opaque fullscreen Tk window."""
 
     def __init__(self, w, h):
-        import tkinter as tk
         self.w, self.h = w, h
-        self.root = tk.Tk()
-        self.root.overrideredirect(True)
-        self.root.attributes("-topmost", True)
-        self.root.geometry(f"{w}x{h}+0+0")
-        self.root.configure(bg="black")
-        self.root.update_idletasks()
-        self.hwnd = user32.GetParent(ctypes.c_void_p(self.root.winfo_id())) or self.root.winfo_id()
-        ex = user32.GetWindowLongW(ctypes.c_void_p(self.hwnd), -20)
-        user32.SetWindowLongW(ctypes.c_void_p(self.hwnd), -20,
-                              ex | WS_EX_LAYERED | WS_EX_TRANSPARENT |
-                              WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+        flags = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | 0x8
+        self.hwnd = user32.CreateWindowExW(flags, 'STATIC', '', 0x80000000,
+            -32000, -32000, w, h, None, None, None, None)
+        if not self.hwnd:
+            raise ctypes.WinError()
         if os.environ.get("PI_OVERLAY_CAPTURE") != "1":
             try:
                 user32.SetWindowDisplayAffinity(ctypes.c_void_p(self.hwnd), WDA_EXCLUDEFROMCAPTURE)
@@ -132,13 +146,10 @@ class LayeredImageWindow:
         self.bits = ctypes.c_void_p()
         self.hbmp = gdi32.CreateDIBSection(self.hdc, ctypes.byref(bmi), 0,
                                            ctypes.byref(self.bits), None, 0)
-        gdi32.SelectObject(self.hdc, self.hbmp)
-        # Keep the window mapped (withdrawn windows reject UpdateLayeredWindow with
-        # ERROR_INVALID_PARAMETER); move it off-screen until it is shown.
-        self.root.update_idletasks()
-        self.root.deiconify()
-        self.root.update_idletasks()
-        user32.SetWindowPos(ctypes.c_void_p(self.hwnd), -1, -32000, -32000, w, h, 0x0010 | 0x0040)
+        self.old_bitmap = gdi32.SelectObject(self.hdc, self.hbmp)
+        if not self.hdc or not self.hbmp or not self.bits.value:
+            user32.DestroyWindow(self.hwnd)
+            raise RuntimeError('Cannot allocate overlay surface')
         self.shown = False
         self.pos = (-32000, -32000)
 
@@ -148,6 +159,15 @@ class LayeredImageWindow:
         data = to_premul_bgra(img)
         ctypes.memmove(self.bits, data, len(data))
         return True
+
+    def set_patch(self, img, x, y):
+        w, h = img.size
+        if not (0 <= x <= self.w - w and 0 <= y <= self.h - h):
+            raise ValueError('Patch outside overlay surface')
+        # Top-down 32-bit DIB: preserve row stride and never retain a view after destroy.
+        buf = (ctypes.c_uint32 * (self.w * self.h)).from_address(self.bits.value)
+        pixels = np.ctypeslib.as_array(buf).reshape(self.h, self.w)
+        pixels[y:y+h, x:x+w] = np.frombuffer(to_premul_bgra(img), np.uint32).reshape(h, w)
 
     def commit(self, alpha=255, x=None, y=None):
         if x is not None:
@@ -161,20 +181,24 @@ class LayeredImageWindow:
                                         ctypes.byref(pos), ctypes.byref(size),
                                         self.hdc, ctypes.byref(src), 0,
                                         ctypes.byref(blend), ULW_ALPHA)
-        self.shown = True
-        return bool(ok)
+        if not ok:
+            self.hide()
+            return False
+        if not self.shown:
+            user32.ShowWindow(self.hwnd, 8)  # SW_SHOWNA: do not activate
+            self.shown = True
+        return True
 
     def hide(self):
         if self.shown:
-            user32.SetWindowPos(ctypes.c_void_p(self.hwnd), -1, -32000, -32000,
-                                self.w, self.h, 0x0010 | 0x0040)
+            user32.ShowWindow(self.hwnd, 0)
             self.shown = False
 
     def destroy(self):
-        try:
-            self.root.destroy()
-        except Exception:
-            pass
+        gdi32.SelectObject(self.hdc, self.old_bitmap)
+        gdi32.DeleteObject(self.hbmp)
+        gdi32.DeleteDC(self.hdc)
+        user32.DestroyWindow(self.hwnd)
 
 
 # ----------------------------------------------------------------------------
@@ -227,6 +251,7 @@ def radial_sprite(radius, color, power=2.0):
     return Image.fromarray(arr, "RGBA")
 
 
+@lru_cache(maxsize=4)
 def load_font(size, bold=True):
     for path in (("C:/Windows/Fonts/msyhbd.ttc" if bold else "C:/Windows/Fonts/msyh.ttc"),
                  "C:/Windows/Fonts/msyh.ttc",
@@ -250,7 +275,7 @@ _FRAME_CACHE = {}
 def render_frame(sw, sh, cfg):
     c1 = parse_color(cfg.get("borderColor", "#22d3ee"))
     c2 = parse_color(cfg.get("borderColor2", "#a78bfa"))
-    key = (sw, sh, c1, c2)
+    key = (sw, sh, c1, c2, bool(cfg.get('border', True)))
     if key in _FRAME_CACHE:
         return _FRAME_CACHE[key]
 
@@ -259,7 +284,8 @@ def render_frame(sw, sh, cfg):
         _FRAME_CACHE[key] = img
         return img
 
-    S = 2
+    # Avoid a 4x pixel supersampling pass on large displays.
+    S = 1 if sw * sh >= 1920 * 1080 else 2
     W, H = sw * S, sh * S
     inset = 3 * S
     radius = 16 * S
@@ -291,18 +317,35 @@ class PillArt:
         self.c1, self.c2 = c1, c2
         S = 3
         self.S = S
-        font = load_font(15 * S, bold=True)
+        font = load_font(23 * S, bold=True)
         probe = ImageDraw.Draw(Image.new("RGBA", (8, 8)))
+        # Constant dimensions let us update text without destroying the HWND.
+        while len(label) > 1 and probe.textlength(label, font=font) > 540*S:
+            label = label[:-2] + '…'
         bb = probe.textbbox((0, 0), label, font=font)
         tw, th = bb[2] - bb[0], bb[3] - bb[1]
         pad_l, dot_area, pad_r = 18 * S, 18 * S, 20 * S
-        w = ((pad_l + dot_area + tw + pad_r) // 2) * 2
-        h = (40 * S // 2) * 2
+        w = 608 * S
+        pad_l = max(pad_l, (w - tw - dot_area) // 2)
+        h = 54 * S
         self.dot_cx = pad_l + 4 * S
         self.dot_cy = h // 2
-        self.w3, self.h3 = w, h
         self.out_w, self.out_h = w // S, h // S
+        base = self._shell(w, h, S, c1, c2).copy()
+        ImageDraw.Draw(base).text((pad_l + dot_area, self.dot_cy - th // 2 - bb[1]),
+                                  label, font=font, fill=(234, 240, 252, 255))
+        self.base = base.resize((self.out_w, self.out_h), Image.LANCZOS)
+        # Align to output pixels. Include the halo, Lanczos spread and an extra
+        # filter margin so cropped resampling matches a full-surface resize.
+        x, y = self.dot_cx // S, self.dot_cy // S
+        self.dot_pos = (x - 14, y - 14)
+        self.dot_base = base.crop(((x-18)*S, (y-18)*S, (x+18)*S, (y+18)*S))
+        self.dot_cx -= (x-18)*S
+        self.dot_cy -= (y-18)*S
 
+    @staticmethod
+    @lru_cache(maxsize=2)
+    def _shell(w, h, S, c1, c2):
         base = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         # drop shadow
         sh = Image.new("L", (w, h), 0)
@@ -333,15 +376,16 @@ class PillArt:
         hll = Image.new("RGBA", (w, h), (255, 255, 255, 0))
         hll.putalpha(hl)
         base.alpha_composite(hll)
-        # label
-        ImageDraw.Draw(base).text((pad_l + dot_area, self.dot_cy - th // 2 - bb[1]),
-                                  label, font=font, fill=(234, 240, 252, 255))
-        self.base3 = base
-        self.base = base.resize((self.out_w, self.out_h), Image.LANCZOS)
+        return base
 
     def render(self, phase):
+        img = self.base.copy()
+        img.paste(self.render_dot(phase), self.dot_pos)
+        return img
+
+    def render_dot(self, phase):
         pulse = 0.5 + 0.5 * math.sin(phase * 2 * math.pi)
-        img = self.base3.copy()
+        img = self.dot_base.copy()
         S = self.S
         cx, cy = self.dot_cx, self.dot_cy
         halo = radial_sprite((7.5 + 2.5 * pulse) * S, self.c1, power=2.0)
@@ -352,110 +396,27 @@ class PillArt:
         d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=tuple(self.c1) + (255,))
         d.ellipse([cx - r * 0.55, cy - r * 0.8, cx + r * 0.05, cy - r * 0.15],
                   fill=(255, 255, 255, 200))
-        return img.resize((self.out_w, self.out_h), Image.LANCZOS)
+        return img.resize((36, 36), Image.LANCZOS).crop((4, 4, 32, 32))
 
 
 # ----------------------------------------------------------------------------
-# Highlight system cursor (replaces the arrow while the overlay is visible)
+# Transparent sprites; the OS pointer remains untouched.
 # ----------------------------------------------------------------------------
 
-OCR_NORMAL = 32512
-SPI_SETCURSORS = 0x0057
+def ring(color, radius=19):
+    img = Image.new('RGBA', (288, 288))
+    draw = ImageDraw.Draw(img)
+    for width, alpha in ((8, 32), (5, 75), (2, 245)):
+        r = 3 * (radius + width / 2)
+        draw.ellipse((144-r, 144-r, 144+r, 144+r), outline=color + (alpha,), width=width*3)
+    return img.resize((96, 96), Image.LANCZOS)
 
 
-class SystemCursor:
-    """Swaps the system arrow for a crisply redrawn version with an accent outline.
-
-    The arrow is drawn as vector polygons at 16x supersampling, so the result is
-    smooth at the native 32px system cursor size (no upscaling, no blur).
-    Restoring re-reads the user's cursor scheme.
-    """
-
-    # classic pointer shape in a 32-unit grid
-    ARROW = [(2.5, 2.0), (2.5, 24.0), (8.2, 18.6), (12.2, 26.8),
-             (16.2, 24.8), (12.4, 16.8), (19.5, 15.8)]
-    HOTSPOT = (2, 2)
-
-    def __init__(self, color, outline=1.7, size=None):
-        self.color = tuple(color)
-        self.outline = float(outline)
-        self.size = int(size or user32.GetSystemMetrics(13) or 32)
-        self.active = False
-        self.cur_path = None
-
-    def render(self):
-        """Vector-render the cursor at native size with strong antialiasing."""
-        from PIL import Image, ImageDraw
-        size = max(16, min(self.size, 64))
-        S = 16
-        W = size * S
-        k = W / 32.0
-        pts = [(x * k, y * k) for x, y in self.ARROW]
-
-        img = Image.new("RGBA", (W, W), (0, 0, 0, 0))
-        d = ImageDraw.Draw(img)
-        d.polygon(pts, fill=(255, 255, 255, 255))
-        w = max(1, int(round(self.outline * k)))
-        for i in range(len(pts)):
-            a, b = pts[i], pts[(i + 1) % len(pts)]
-            d.line([a, b], fill=self.color + (255,), width=w)
-            r = w / 2.0
-            d.ellipse([a[0] - r, a[1] - r, a[0] + r, a[1] + r],
-                      fill=self.color + (255,))
-        return img.resize((size, size), Image.LANCZOS)
-
-    @staticmethod
-    def _write_cur(img, hotspot, path):
-        import struct
-        import numpy as np
-        a = np.asarray(img.convert("RGBA")).astype(np.uint8)
-        h, w = a.shape[:2]
-        bgra = a[:, :, [2, 1, 0, 3]][::-1].copy()  # BGRA, bottom-up
-        and_row = ((w + 31) // 32) * 4
-        and_mask = b"\x00" * (and_row * h)
-        data = struct.pack("<IiiHHIIiiII", 40, w, h * 2, 1, 32, 0,
-                           len(bgra) + len(and_mask), 0, 0, 0, 0)
-        data += bgra.tobytes() + and_mask
-        header = struct.pack("<HHH", 0, 2, 1)
-        entry = struct.pack("<BBBBHHII", w if w < 256 else 0, h if h < 256 else 0, 0, 0,
-                            hotspot[0], hotspot[1], len(data), 6 + 16)
-        with open(path, "wb") as fh:
-            fh.write(header + entry + data)
-
-    def install(self):
-        if self.active:
-            return True
-        try:
-            tmp_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cursor")
-            os.makedirs(tmp_dir, exist_ok=True)
-            self.cur_path = os.path.join(tmp_dir, "pi-cursor.cur")
-            img = self.render()
-            self._write_cur(img, self.HOTSPOT, self.cur_path)
-
-            user32.LoadImageW.restype = ctypes.c_void_p
-            user32.LoadImageW.argtypes = [ctypes.c_void_p, wt.LPCWSTR, wt.UINT,
-                                          ctypes.c_int, ctypes.c_int, wt.UINT]
-            handle = user32.LoadImageW(None, self.cur_path, 2, 0, 0, 0x0010)
-            if not handle:
-                return False
-            copy = user32.CopyIcon(ctypes.c_void_p(handle))
-            if not copy:
-                return False
-            ok = user32.SetSystemCursor(ctypes.c_void_p(copy), OCR_NORMAL)
-            if ok:
-                self.active = True
-            return bool(ok)
-        except Exception:
-            return False
-
-    def restore(self):
-        if not self.active:
-            return
-        try:
-            user32.SystemParametersInfoW(SPI_SETCURSORS, 0, None, 0)
-        except Exception:
-            pass
-        self.active = False
+def coordinates(value, count):
+    if isinstance(value, (list, tuple)) and len(value) == count:
+        if all(type(v) is int and abs(v) < 2**30 for v in value):
+            return tuple(value)
+    return None
 
 
 # ----------------------------------------------------------------------------
@@ -472,7 +433,18 @@ class Overlay:
         self.frame_win = LayeredImageWindow(self.sw, self.sh)
         self.pill_win = None
         self.pill_art = None
-        self.sys_cursor = None
+        self.pill_dirty = False
+        self.pill_previous = self.pill_blend = None
+        self.cursor_state = None
+        self.active_until = 0.0
+        self.cursor_win = LayeredImageWindow(96, 96)
+        self.ripple_win = LayeredImageWindow(96, 96)
+        self.ripple = None
+        self.target = None
+        self.frame_sig = None
+        self.frame_alpha = None
+        self.target_win = None
+        self.ring_color = None
 
         self.visible = False
         self.until = 0.0
@@ -481,8 +453,7 @@ class Overlay:
         self.alpha = 0.0
         self.cfg = {}
         self.sig = None
-        self.cursor_xy = (0, 0)
-        self.frame_shown = False
+        self.cursor_xy = wt.POINT()
         self.inbox = queue.Queue()
         threading.Thread(target=self._stdin_loop, daemon=True).start()
 
@@ -492,29 +463,87 @@ class Overlay:
             if not line:
                 continue
             try:
-                self.inbox.put(json.loads(line))
+                request = json.loads(line)
+                if request.get('cmd') == 'abort':
+                    # Dedicated visual-only process. Do not wait for a blocked renderer.
+                    os._exit(0)
+                self.inbox.put(request)
             except Exception:
                 continue
-        self.inbox.put({"cmd": "quit"})
+        os._exit(0)  # owner disconnected: never leave a topmost surface behind
 
     # ------------------------------ control ------------------------------
 
     def start(self, ms, cfg):
         self.cfg = dict(cfg or {})
         self.until = time.time() + max(0.2, float(ms) / 1000.0)
-        c1 = parse_color(self.cfg.get("borderColor", "#22d3ee"))
-        c2 = parse_color(self.cfg.get("borderColor2", "#a78bfa"))
-        cc = parse_color(self.cfg.get("cursorColor", "#fbbf24"), fallback=(251, 191, 36))
-        label = self.cfg.get("label")
+        self.cc = parse_color(self.cfg.get('cursorColor', '#fbbf24'), (251, 191, 36))
+        self._target(self.cfg.get('target'))
+        if self.cfg.get('click') is not None:
+            self._click(self.cfg['click'])
+        self._intent(self.cfg.get('intent'))
+        if self.cfg.get('cursor', True):
+            if self.cc != self.ring_color:
+                self.cursor_win.set_image(ring(self.cc))
+                self.ring_color = self.cc
+                self.cursor_state = None
+        else:
+            self.cursor_win.hide()
+            self.cursor_state = None
+        if not self.visible or self.fade_dir == -1:
+            self.fade_dir = 1
+            self.fade_t0 = time.time() - self.alpha * self.FADE_IN
+        self.visible = True
+
+    def _target(self, rect):
+        self.target = coordinates(rect, 4)
+        if self.target and min(self.target[2:]) <= 0:
+            self.target = None
+        sig = (self.cfg.get('borderColor'), self.cfg.get('borderColor2'),
+               self.cfg.get('border', True))
+        if sig != self.frame_sig:
+            self.frame_win.set_image(render_frame(self.sw, self.sh, self.cfg))
+            self.frame_sig = sig
+            self.frame_alpha = None
+        # Target changes should never rebuild the full desktop bitmap.
+        if self.target:
+            x, y, w, h = self.target
+            w, h = min(w,self.sw), min(h,self.sh)
+            size = (w+6, h+6)
+            if not self.target_win or (self.target_win.w,self.target_win.h) != size:
+                if self.target_win:
+                    self.target_win.destroy()
+                self.target_win = LayeredImageWindow(*size)
+            mark = Image.new('RGBA',size)
+            ImageDraw.Draw(mark).rounded_rectangle((0,0,w+5,h+5),radius=6,outline=self.cc+(240,),width=3)
+            self.target_win.set_image(mark)
+            self.target_win.commit(255,x-3,y-3)
+        elif self.target_win:
+            self.target_win.hide()
+
+    def _click(self, point):
+        xy = coordinates(point, 2)
+        if xy:
+            self.ripple = (*xy, time.time())
+
+    def _intent(self, text):
+        label = text or self.cfg.get('label')
         if label is None:
-            label = "Pi 正在操作"
-        sig = (c1, c2, cc, label, bool(self.cfg.get("border", True)),
-               bool(self.cfg.get("cursor", True)))
+            label = 'Pi 正在操作'
+        label = ' '.join(str(label).split())[:96]
+        c1 = parse_color(self.cfg.get('borderColor', '#22d3ee'))
+        c2 = parse_color(self.cfg.get('borderColor2', '#a78bfa'))
+        sig = (c1, c2, label)
         if sig != self.sig:
             self.sig = sig
-            frame = render_frame(self.sw, self.sh, self.cfg)
-            self.frame_win.set_image(frame)
+            self.pill_dirty = True
             if label:
+                if self.pill_art and self.pill_win.shown and self.fade_dir == 0 and self.alpha == 1:
+                    if self.pill_previous is None:
+                        self.pill_previous = self.pill_art.render((time.time() - self._t0) * 0.55)
+                    elif self.pill_blend is not None:
+                        self.pill_previous = self.pill_blend
+                    self.blend_start = time.time()
                 self.pill_art = PillArt(label, c1, c2)
                 if (self.pill_win is None or
                         (self.pill_win.w, self.pill_win.h) != (self.pill_art.out_w, self.pill_art.out_h)):
@@ -523,23 +552,9 @@ class Overlay:
                     self.pill_win = LayeredImageWindow(self.pill_art.out_w, self.pill_art.out_h)
             else:
                 self.pill_art = None
-            want_cursor = sig[5]
-            if want_cursor:
-                if self.sys_cursor is None:
-                    self.sys_cursor = SystemCursor(cc)
-                if self.sys_cursor.color != cc:
-                    self.sys_cursor.restore()
-                    self.sys_cursor = SystemCursor(cc)
-            else:
-                if self.sys_cursor is not None:
-                    self.sys_cursor.restore()
-                self.sys_cursor = None
-
-        self.visible = True
-        if self.fade_dir != 1:
-            self.fade_dir = 1
-            self.fade_t0 = time.time()
-            self.alpha = min(self.alpha, 0.001)
+                self.pill_previous = self.pill_blend = None
+                if self.pill_win:
+                    self.pill_win.hide()
 
     def stop(self):
         if self.visible and self.fade_dir != -1:
@@ -551,31 +566,53 @@ class Overlay:
         self.fade_dir = 0
         self.alpha = 0.0
         self.frame_win.hide()
+        self.frame_alpha = None
+        if self.target_win:
+            self.target_win.hide()
         if self.pill_win is not None:
             self.pill_win.hide()
-        if self.sys_cursor is not None:
-            self.sys_cursor.restore()
-        self.frame_shown = False
+        self.pill_previous = self.pill_blend = None
+        self.cursor_win.hide()
+        self.cursor_state = None
+        self.ripple_win.hide()
+        self.ripple = None
 
     # ------------------------------ frame loop ------------------------------
 
     def tick(self):
-        now = time.time()
         try:
             while True:
                 req = self.inbox.get_nowait()
+                if not isinstance(req, dict):
+                    continue
                 cmd = req.get("cmd")
                 if cmd == "show":
-                    self.start(float(req.get("ms", 4000)), req.get("cfg") or {})
+                    cfg = req.get('cfg') or {}
+                    self.start(float(req.get('ms',4000)), cfg)
+                    if req.get('ready') and self.pill_win and self.pill_art:
+                        self.pill_previous = self.pill_blend = None
+                        img = self.pill_art.render(0)
+                        self.pill_win.set_image(img)
+                        if self.pill_win.commit(255,(self.sw-img.width)//2,16):
+                            self.alpha, self.fade_dir = 1.0, 0
+                            print(req['ready'],flush=True)
                 elif cmd == "hide":
                     self.stop()
                 elif cmd == "quit":
                     return False
+                elif self.visible:
+                    if cmd == 'intent':
+                        self._intent(req.get('text'))
+                    elif cmd == 'target':
+                        self._target(req.get('rect'))
+                    elif cmd == 'click':
+                        self._click((req.get('x'), req.get('y')))
         except queue.Empty:
             pass
         if not self.visible:
             return True
 
+        now = time.time()
         if self.fade_dir != -1 and now > self.until:
             self.fade_dir = -1
             self.fade_t0 = now
@@ -593,39 +630,68 @@ class Overlay:
         a255 = int(round(255 * self.alpha))
         phase = ((now - self._t0) * 0.55) % 1.0
 
-        if self.cfg.get("border", True):
-            self.frame_win.commit(alpha=a255, x=0, y=0)
+        if self.cfg.get('border',True):
+            if self.frame_alpha != a255 and self.frame_win.commit(alpha=a255,x=0,y=0):
+                self.frame_alpha = a255
         else:
             self.frame_win.hide()
 
         if self.pill_art is not None and self.pill_win is not None:
-            pimg = self.pill_art.render(phase)
-            self.pill_win.set_image(pimg)
-            self.pill_win.commit(alpha=a255, x=(self.sw - pimg.width) // 2, y=16)
+            art = self.pill_art
+            if self.pill_previous is not None and (self.fade_dir or now - self.blend_start >= 0.14):
+                self.pill_previous = self.pill_blend = None
+            if self.pill_previous is not None:
+                t = max(0, (now - self.blend_start) / 0.14)
+                self.pill_blend = Image.blend(self.pill_previous, art.render(phase), t*t*(3-2*t))
+                self.pill_win.set_image(self.pill_blend)
+            else:
+                if self.pill_dirty:
+                    self.pill_win.set_image(art.base)
+                    self.pill_dirty = False
+                self.pill_win.set_patch(art.render_dot(phase), *art.dot_pos)
+            self.pill_win.commit(alpha=a255, x=(self.sw - art.out_w) // 2, y=16)
 
-        if self.sys_cursor is not None and not self.sys_cursor.active:
-            self.sys_cursor.install()
+        if self.cfg.get('cursor', True) and user32.GetCursorPos(ctypes.byref(self.cursor_xy)):
+            state = (a255, self.cursor_xy.x - 48, self.cursor_xy.y - 48)
+            if state != self.cursor_state:
+                if self.cursor_state and state[1:] != self.cursor_state[1:]:
+                    self.active_until = now + 0.2
+                if self.cursor_win.commit(*state):
+                    self.cursor_state = state
+                else:
+                    self.cursor_state = None
+        if self.ripple:
+            x, y, started = self.ripple
+            t = max(0, (now - started) / 0.45)
+            if t >= 1:
+                self.ripple_win.hide()
+                self.ripple = None
+            else:
+                self.ripple_win.set_image(ring(self.cc, 8 + 34 * (2*t - t*t)))
+                self.ripple_win.commit(a255 * (1-t), x-48, y-48)
         return True
 
     _t0 = time.time()
 
+    def _frame_ns(self):
+        # Retain the original idle pulse/poll rate; track moving pointers at ~60 Hz.
+        active = self.cursor_state and time.time() < self.active_until
+        return 16_666_667 if active or self.pill_previous is not None else 33_000_000
+
     def run(self):
-        frame_ns = 33_000_000  # ~30fps
         next_ns = time.perf_counter_ns()
         try:
             while True:
-                if not self.tick():
+                if not pump_messages() or not self.tick():
                     break
-                next_ns += frame_ns
+                next_ns += self._frame_ns()
                 sleep = (next_ns - time.perf_counter_ns()) / 1e9
                 if sleep > 0:
                     time.sleep(min(sleep, 0.05))
                 else:
                     next_ns = time.perf_counter_ns()
         finally:
-            if self.sys_cursor is not None:
-                self.sys_cursor.restore()
-            for w in (self.frame_win, self.pill_win):
+            for w in (self.frame_win, self.pill_win, self.cursor_win, self.ripple_win, self.target_win):
                 if w is not None:
                     w.destroy()
 
@@ -635,10 +701,10 @@ class Overlay:
 # ----------------------------------------------------------------------------
 
 def _preview(out_path=None):
-    from PIL import ImageGrab
+    # Synthetic canvas: preview never captures desktop content.
     out_path = out_path or os.environ.get("PI_OVERLAY_PREVIEW",
                                           "C:/Windows/Temp/overlay-preview.png")
-    sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+    sw, sh = 1280, 720
     cfg = {}
     try:
         st = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
@@ -647,7 +713,7 @@ def _preview(out_path=None):
                 cfg = (json.load(fh).get("overlay") or {})
     except Exception:
         pass
-    screen = ImageGrab.grab(all_screens=True).convert("RGBA")
+    screen = Image.new('RGBA', (sw, sh), '#192233')
     screen.alpha_composite(render_frame(sw, sh, cfg))
     c1 = parse_color(cfg.get("borderColor", "#22d3ee"))
     c2 = parse_color(cfg.get("borderColor2", "#a78bfa"))
@@ -655,10 +721,7 @@ def _preview(out_path=None):
     label = cfg.get("label", "Pi 正在操作")
     pill = PillArt(label, c1, c2).render(0.25)
     screen.alpha_composite(pill, ((sw - pill.width) // 2, 16))
-    sc = SystemCursor(cc)
-    cur = sc.render()
-    px, py = sw // 2 + 160, sh // 2
-    screen.alpha_composite(cur, (px - sc.HOTSPOT[0], py - sc.HOTSPOT[1]))
+    screen.alpha_composite(ring(cc), (sw // 2 + 112, sh // 2 - 48))
     screen.convert("RGB").save(out_path)
     print(out_path)
 

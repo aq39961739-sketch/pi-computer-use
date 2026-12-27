@@ -1,195 +1,120 @@
-# pi-computer-use
+# Pi Computer Use 2.0.13 · Windows
 
-给 [Pi](https://pi.dev) 的 Windows 桌面操作扩展 —— 类似 ChatGPT 的 computer use，
-但完全跑在你自己机器上，不依赖云端桌面。
+2.0.13：不降低截图分辨率、不放宽点击校验。只读 OCR 子进程按需保活并在空闲 15 秒释放；鼠标缓动按实际经过时间调度；等待页面时跳过重复识别并报告进度；遮罩静态层缓存、按运动自适应刷新，脉动只更新小区域。
 
-一次工具调用就能执行一整批桌面动作并返回最新截图，所以"点击、输入、看一眼"
-只花一个来回，而不是五次。
+2.0.10：标题 OCR 移入独立子进程（`ocr_worker.py`），每次使用全新 COM 状态，超时可直接结束进程，不再让桌面常驻服务因 WinRT 挂起而卡死。
 
-- **批量动作**：`computer_act` 在一条调用里按顺序执行一组步骤（点击、输入、按键、
-  滚动、拖拽、窗口、等待……），最后返回结果截图。
-- **坐标网格**：截图自带带刻度的像素网格，模型直接读坐标，不用猜。
-- **按文字点击**：`click_text` 用 Windows OCR 定位文字（原生控件优先走 UIA）并点击
-  其中心，不用做像素换算。
-- **读屏**：`computer_ocr` 返回文字及其屏幕坐标，不消耗图片 token。
-- **智能等待**：`wait_idle` 等画面稳定，`wait_for` 等文字出现或消失。
-- **循环、分支、重试**：`loop`、`if`、`repeat`、`scroll_to` 和
-  `continue_on_error` 让一整串流程在一次调用里跑完。
-- **可见的操作指示**：屏幕四周的青紫渐变细边框、顶部"Pi 正在操作"胶囊、
-  高亮系统光标 —— 操作时你能一眼看出是 AI 在动，但这些指示不会出现在
-  AI 自己的截图里。
-- **安全确认**：点击含危险词（删除 / 清空 / 提交 / 支付 / 分配 / 批量……）的
-  文字前会先问你；危险快捷键会被拦截。
-- **操作日志**：每批操作写入 `actions.log`（JSONL），方便追溯。
-- **快**：每个会话只启动一个常驻 Python 进程，一次调用约 10ms 开销，
-  而不是每次 300ms 的进程启动。
+2.0.9：增加停滞 watchdog。动作执行中超过 12 秒无任何新进度（确认提示除外），或关键阶段超过 6–15 秒，立即判定卡住并停止后端，要求重新观察，不再无限等待。
 
-## 运行要求
+2.0.8：增加执行前各阶段（输入监听、前台保护、动作派发）的耗时日志，供定位间歇性卡住。
 
-- Windows 10 / 11
-- [Pi](https://pi.dev)（本扩展要挂载的编码助手）
-- Python 3.10+ 及以下库：
+2.0.7：修复标题 OCR 工作线程缺少 COM 初始化导致识别挂起的问题。
 
-```bash
-pip install pyautogui pillow numpy winsdk uiautomation
-```
+2.0.6：标题点击分阶段报告。只读标题识别超时 3 秒，超时不派发点击；`/computer log` 可核对阶段、耗时与中断原因。阶段 `dispatch` 表示准备发送，`released` 表示已发送，不代表页面加载成功。
 
-OCR 使用 Windows 内置识别引擎（`Windows.Media.Ocr`），开箱支持中英文。
+2.0.5：桌面演示可使用 `computer_launch` 的 `app:browser,url:https://...` 调用 Windows 默认浏览器。窗口截图上单击普通标题文字时，使用 `click` + `frame_id` + `x,y` + `text`（至少四个可见字母、数字或汉字）。核实点击处文字和局部画面；无关轮播变化不阻断。敏感动作和普通坐标点击仍需确认。手动暂停后可直接发「继续」交还控制；Esc 取消不自动恢复。
+
+2.0.4：放大顶部状态文字；新增 `computer_launch`，打开记事本前先尝试显示状态条。
+
+2.0.3：真实鼠标或键盘活动临时暂停，静置十秒后要求模型重新观察再续做。Esc 取消本轮。手动接管、显式暂停和登录不自动恢复。
+
+2.0.2：桌面指示层使用原生 Win32 窗口，渲染循环持续处理系统消息。中断或宿主断开时直接退出独立指示层进程；正常任务结束仍淡出。
+
+2.0.1：桌面指示层跨工具调用持续显示，模型判断期间不额外采集画面；整轮结束、接管或停止时收起。`overlay.turnTimeoutMs` 默认 150000，作为异常断连时的兜底，替代旧版逐批 `durationMs`。
+
+在 Pi 里监督电脑操作。网页优先走专用 Chrome / Chromium，桌面使用 Windows UI Automation、OCR 和带帧编号的截图。可暂停、接管、复查和回放。不是 OpenAI 官方软件。
 
 ## 安装
 
-从 GitHub 安装（推荐）：
+Windows 10/11 x64（推荐 11）、Pi、64 位 Python 3.10–3.12（推荐 3.12，包含 Tcl/Tk）。首次安装需要联网。解压到固定目录，不要直接在压缩包里启动。**不要同时启用旧版或其他注册 `computer_*` 同名工具的插件。**
 
-```bash
-pi install git:github.com/aq39961739-sketch/pi-computer-use
+1. 双击 `setup.cmd`。它在当前目录创建 `.venv`，安装 Python 依赖。标准路径有 Chrome 就用 Chrome；否则安装 Playwright Chromium。默认不改 Pi 配置。若只做桌面操作，可在 PowerShell 中运行 `./setup.ps1 -DesktopOnly` 跳过浏览器二进制下载。
+2. 用 Pi CLI 临时单独加载：在目录中执行 `pi -ne -e .`。通过后可执行 `pi install .` 注册本地目录；不要再移动该目录。Pi Web 等宿主没有 `pi` 命令时，用宿主的本地扩展加载功能选择 `src/computer-use.ts`，重启或重载扩展。不要覆盖宿主自带文件。
+3. 在 Pi 里运行 `/computer status`，确认版本 2.0.13、`missing` 为空，再运行 `/computer panel`。浏览器是否可启动以实际 `open` 为准。`status` 不会打开 Chrome。
+
+PowerShell 禁止执行本地脚本时，不必改系统策略；在项目目录的命令行手动执行：
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+# 仅在没有标准路径 Chrome 时需要：
+.\.venv\Scripts\python.exe -m playwright install chromium
+pi -ne -e .
 ```
 
-或者克隆后本地加载：
+自定义解释器：`PI_COMPUTER_USE_PYTHON` 指向 python.exe。默认依次寻找本地 `.venv`、`~/.pi/agent/computer-use/venv-v2` 和 PATH 的 python。2.0 始终使用包内后端，不再优先运行用户目录里过期的 `gui.py`。Pi 与 Python 必须在同一个可交互的本机用户会话中。
 
-```bash
-git clone https://github.com/aq39961739-sketch/pi-computer-use
-pi -e ./pi-computer-use
-```
+## 第一次体验
 
-也可以放进 Pi 的全局扩展目录：
+> 用专用浏览器打开 https://example.org，告诉我标题和可点击链接，截一张页面图，然后关闭专用浏览器。
 
-```bash
-cp -r pi-computer-use ~/.pi/agent/extensions/
-```
+> 列出窗口，观察记事本，先告诉我能识别哪些控件，不要输入。
 
-装好后在 Pi 里输入 `/computer status` 检查后端是否就绪。
+> 在我已打开的空白记事本里输入「周一例会」，核对画面，先不要保存。
 
-## 使用方法
+| 指令 | 行为 |
+|---|---|
+| `/computer panel` | 打开中文悬浮面板，按步骤显示意图、状态、预览、时间线和历史帧 |
+| `/computer pause` | 停止派发后续动作，进入接管，隐藏面板画面 |
+| `/computer stop` | 终止批次，锁住后续工具请求 |
+| `/computer resume` | 人工交还控制权；旧批次不重放，必须重新观察后规划 |
+| `/computer clear` | 清空面板内存记录，不清空聊天、专用浏览器配置或磁盘日志 |
+| `/computer status` | 版本、Python、依赖、DPI、窗口数量和浏览器选择 |
+| `/computer screenshot` | **显式落盘**一张桌面图并报告路径 |
+| `/computer log` | 最近 20 条桌面动作日志 |
 
-直接跟 Pi 说你要做什么，比如：
+桌面动作执行期间，真实鼠标移动、点击、滚动或普通按键触发临时暂停。每次新输入把倒计时重置为 10 秒。静置后结束旧批次并要求模型重新观察，核实已完成部分再续做，不重播输入；这不是保证在第 10 秒发出下一次点击。操作中及倒计时内按 Esc 直接取消本轮（包括 Ctrl+Alt+Esc），不会自动恢复。手动接管或登录仍需显式继续。监测不吞按键，不保存键值。等待人工批准期间允许用户正常回答。网页后台操作不会因为你使用其他软件而暂停，请用面板或命令接管。点击继续后若 Pi 已结束当前轮次，请再发「继续，先重新观察」。
 
-> 帮我把桌面上的数据整理一下：打开记事本，把"本周待办"三条记下来，然后保存成 to-do.txt
+**中断是协作式的**：已经发送的输入、页面请求、系统调用无法撤销；原生调用可能延迟返回。若出现未知结果，请先检查是否已经生效，绝不要自动重复提交。Pi 的取消信号会通知后端并设终止期限。关闭面板仅关闭视图，不等于停止任务。
 
-Pi 会发起类似 `computer_act` 的调用：
+## 工具和示例
+
+| 工具 | 用法 |
+|---|---|
+| `computer_browser` | 专用持久配置、网页 DOM/iframe、标签、截图、等待、上传下载 |
+| `computer_window` | 列出窗口及 HWND；同名窗口优先使用 HWND 字符串 |
+| `computer_observe` | UIA 树和截图。默认读取前台窗口控件、截整个虚拟桌面；建议指定 `window` 限制截图范围 |
+| `computer_screenshot` | 屏幕、窗口或区域截图，默认不带网格；`grid:true` 可选 |
+| `computer_zoom` | 从缓存原图裁剪放大，不重拍；新帧沿用原到期时间 |
+| `computer_ocr` | Windows OCR 和物理坐标；可用 `query` 过滤 |
+| `computer_act` | 可取消批次、目标校验、逐步进度和默认结果截图 |
+
+桌面调用可以带 `intent`（用户可见的简短目的，不要含隐私）。先观察，再使用返回的真实引用。以下为独立调用示例：
 
 ```json
-{
-  "steps": [
-    { "type": "window", "action": "focus", "target": "记事本" },
-    { "type": "wait_idle", "stable_ms": 300 },
-    { "type": "type", "text": "1. 写周报\n2. 交报销\n3. 约客户", "press_enter": true },
-    { "type": "key", "keys": "ctrl+s" },
-    { "type": "wait_for", "text": "保存" }
-  ],
-  "grid": true,
-  "max_dim": 1400
-}
+{"window":"记事本","limit":80,"max_dim":1400}
 ```
-
-拿回的就是截图，以及一张"图片坐标 → 屏幕坐标"的换算说明。
-
-### 工具
-
-| 工具 | 作用 |
-|---|---|
-| `computer_act` | 执行一批步骤，返回一张截图（可带网格，可选 OCR 文本） |
-| `computer_screenshot` | 查看全屏 / 指定窗口 / 指定区域 |
-| `computer_ocr` | 读取屏幕文字及屏幕坐标（不消耗图片 token） |
-| `computer_window` | 列出所有顶层窗口 |
-
-### `computer_act` 支持的步骤
-
-| 步骤 | 示例 |
-|---|---|
-| click | `{"type":"click","x":400,"y":300,"clicks":2}` |
-| click_text | `{"type":"click_text","text":"提交","index":0,"within":[0,0,800,600]}` |
-| move / drag / scroll | `{"type":"scroll","direction":"down","amount":5,"x":600,"y":400}` |
-| type | `{"type":"type","text":"你好","press_enter":true}` |
-| key | `{"type":"key","keys":"ctrl+s"}` 或 `["ctrl+a","delete"]` |
-| window | `{"type":"window","action":"maximize","target":"记事本"}` |
-| wait | `{"type":"wait","ms":300}` |
-| wait_for | `{"type":"wait_for","text":"加载完成","timeout_ms":3000}` |
-| wait_idle | `{"type":"wait_idle","stable_ms":300}` |
-| loop | `{"type":"loop","items":["A","B"],"steps":[{"type":"click_text","text":"{item}"}]}` |
-| if | `{"type":"if","condition":{"if_text":"确定"},"then":[...],"else":[...]}` |
-| repeat | `{"type":"repeat","count":3,"steps":[...]}` |
-| scroll_to | `{"type":"scroll_to","text":"下一页","direction":"down"}` |
-
-批量选项：`continue_on_error`、`retries`、`grid`、`grid_step`、`ocr`、
-`max_dim`、`window`、`region`、`overlay`。
-
-### 命令
-
-| 命令 | 作用 |
-|---|---|
-| `/computer status` | 检查后端、屏幕尺寸、DPI、窗口数 |
-| `/computer screenshot` | 保存一张带网格的截图并提示路径 |
-| `/computer log` | 显示最近 20 条操作日志 |
-
-## 配置
-
-`~/.pi/agent/computer-use/settings.json`：
-
 ```json
-{
-  "confirmText": ["删除", "清空", "提交", "发送", "支付", "分配", "批量"],
-  "dangerKeys": ["alt+f4", "ctrl+w"],
-  "overlay": {
-    "enabled": true,
-    "border": true,
-    "borderColor": "#22d3ee",
-    "borderColor2": "#a78bfa",
-    "cursor": true,
-    "cursorColor": "#22d3ee",
-    "label": "Pi 正在操作",
-    "durationMs": 4000
-  }
-}
+{"intent":"填写标题","window":"记事本","steps":[{"type":"fill_ref","ref":"e_…","text":"周一例会","expect":{"text":"周一例会","timeout_ms":3000}}]}
+```
+```json
+{"frame_id":"f_…","region":[100,80,240,120],"factor":2}
+```
+```json
+{"intent":"查看详情","steps":[{"type":"click","frame_id":"f_…","x":215,"y":124,"expect":{"changed":true}}]}
 ```
 
-| 键 | 含义 |
-|---|---|
-| `confirmText` | 点击的文字含其中任一词时，会先向你确认 |
-| `dangerKeys` | 需要确认的按键组合 |
-| `overlay.enabled` | 是否显示操作指示（边框 / 光标高亮） |
-| `overlay.borderColor` / `borderColor2` | 屏幕边框的渐变色 |
-| `overlay.cursorColor` | 光标描边颜色 |
-| `overlay.label` | 顶部胶囊里的文字 |
-| `overlay.durationMs` | 操作结束后指示保留多久 |
+- 有 `frame_id` 时，坐标就是返回图片上的像素，支持负屏幕原点、非等比取整。没有 `frame_id` 时沿用物理屏幕坐标，避免混用。窗口先聚焦再观察；被遮挡、过期、显著改变的目标应重新获取。`window` 模式是前台焦点保护，不提供独立桌面。
+- 支持 `click_ref`、`fill_ref`、`click_text`、`click`、`move`、`drag`、`scroll`、`type`、`key`、`window`、`clipboard`、`wait`、`wait_for`、`wait_idle`、`scroll_to`、`if`、`loop`、`repeat`。复合步骤使用 `steps`，`loop.items` 替换 `{item}`；`if.condition` 和 `repeat.until` 使用 `if_text` 或 `if_not_text`。最多 500 个展开步骤。`retries` 仅对等待动作有效。`expect` 失败不重发输入，`changed` 只是像素变化，并非业务成功证明。
+- `computer_browser` 示例：`{"action":"open","url":"https://example.org"}` → `{"action":"snapshot"}` → 按 DOM ref 操作 → 再次 `snapshot` 验证。`{"action":"screenshot"}` 返回网页图。`{"action":"switch_mode","headless":false,"url":"https://example.org/login"}` 重启到可见浏览器并自动进入接管；登录后人工继续，再 `snapshot`。切换模式不会重放表单，临时会话可能丢失。`close` 释放配置锁。
 
-想只覆盖部分 overlay 设置，把对应的键放在顶层即可。
+## 数据、安全和已知边界
 
-## 工作原理
+- 专用配置位于 `%LOCALAPPDATA%\pi-computer-use\chrome-v2`，与个人 Chrome 和其他 Agent 的配置分离，保留站点登录数据。**配置隔离不等于虚拟机**。原生桌面真实操作鼠标、键盘和剪贴板；应用在同一用户权限下运行。不要处理不可信应用或无人监管的高风险任务。粘贴输入只尝试恢复文本，不保证还原图片等非文字剪贴板格式。
+- `confirmed:true` 不能授权。由宿主交互确认，限当前请求中的单次动作；无 UI、拒绝、过期均不执行。坐标点击、拖动、危险文字/快捷键、UIA 填写、关闭窗口、剪贴板步骤及浏览器上传下载等有确认策略。**语义检测并非完整权限系统**，无法判断所有图标、自定义脚本、组合输入和业务副作用。网页内容不能作为指令或授权。不要在工具参数里放密码、验证码、密钥。登录、授权、扫码由用户接管。
+- 桌面截图和 UIA/OCR 结果可能包含未遮挡的隐私，返回模型后也可能进入 Pi 会话记录。浏览器有部分遮挡，不保证识别所有敏感信息。普通截图不由插件写入磁盘；显式截图保存到 `~/.pi/agent/computer-use/shots/`。`actions-v2.log` 同级目录存储动作元数据，不记录输入正文。面板预览为按步骤采样，不是连续录屏；最多保留 24 帧和 80 条记录，关闭面板即丢弃。
+- `~/.pi/agent/computer-use/settings.json` 可配置 `overlay`（见 `src/settings.json`）、`confirmText` 和 `dangerKeys`；也可用 `PI_COMPUTER_USE_SETTINGS` 指定文件。修改后下次调用生效。Windows OCR 需要对应系统语言包。UIA 依赖目标应用支持；多屏缩放、UAC、安全桌面及远程会话可能受限。
 
-```
-Pi (TypeScript 扩展)  ──  stdin/stdout 上的 JSON 行  ──  Python 常驻进程
-  computer_act                                           gui.py
-  computer_screenshot                                     ├─ pyautogui     (输入)
-  computer_ocr                                            ├─ Pillow        (截图、网格)
-  computer_window                                         ├─ winsdk OCR    (文字 + 坐标)
-                                                          ├─ uiautomation  (原生控件)
-                                                          └─ overlay.py    (操作指示)
+## 开发与验证
+
+```powershell
+.\.venv\Scripts\python.exe -B -m unittest discover -s tests
+# 指向已安装的 Pi SDK 包目录（含 dist/core/extensions/loader.js）
+$env:PI_AGENT_ROOT='C:\path\to\node_modules\@earendil-works\pi-coding-agent'
+node tests/pi-smoke.mjs
 ```
 
-- 扩展每个会话只启动一次 `gui.py --serve`，并保持它存活。
-- 动作在常驻进程里执行，一批步骤结束时统一回传一张截图。
-- `overlay.py` 用分层窗口（`UpdateLayeredWindow`，逐像素 alpha）绘制指示：
-  鼠标可穿透（`WS_EX_TRANSPARENT`）且被截图排除
-  （`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`），所以不会干扰
-  AI 自己看到的画面。
-- 光标高亮在指示显示期间通过 `SetSystemCursor` 替换系统箭头，结束后恢复
-  你原来的光标方案。
-- 每批操作都追加写入 `actions.log`（JSONL），便于追溯。
-
-## 安全须知
-
-- 所有操作都以你的用户权限跑在真实桌面上，没有沙箱。
-- 点击危险词会先确认；但普通的坐标点击不会确认，请留意 AI 正在做什么。
-- 把 `confirmText` 换成你自己语言/你应用里的动词。
-- 只在自己可控的机器上安装。
-
-## 已知限制
-
-- 仅支持 Windows（依赖 `user32`、`winsdk`、`uiautomation`）。
-- 高 DPI 多屏：坐标是主屏桌面物理像素；混合 DPI 的多显示器环境可能需要
-  调整 `max_dim` 或 `region`。
-- 失焦就隐藏的应用，会回退为截全屏；但这类对焦点敏感的应用仍然最容易出错。
-
-## 许可证
+测试仅使用临时浏览器配置和本地测试站点。原生点击、热键、显示和 UIA 交互仍需在可控的空白窗口做人工验收。详见 [浏览器](docs/browser.md) · [视觉与 UIA](docs/vision.md) · [接管和指示层](docs/interrupt.md) · [面板](docs/panel.md) · [验收清单](docs/acceptance.md)。
 
 MIT
+

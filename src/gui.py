@@ -5,8 +5,8 @@ Modes:
   python gui.py <command> '<json args>'   one-shot: run command, print one JSON line
   python gui.py --serve                   long-lived daemon: JSON lines on stdin -> JSON lines on stdout
 
-Commands: info, screenshot, act, ocr, uia, window, clipboard, ping, shutdown
-(plus click/move/drag/scroll/type/key/wait for scripting).
+CLI: info, screenshot, ocr, window, log, ping. Interactive-only: act, browser, observe, zoom.
+Control requests are handled on a separate reader thread.
 
 Features
   - coordinate grid burned into screenshots (grid=true)
@@ -19,16 +19,24 @@ Features
 
 import ctypes
 import ctypes.wintypes as wt
+import io
 import json
 import os
 import re
 import sys
 import threading
 import time
+from control import controller as ctl, Halt
+from session import Session, encode
+from vision import Vision
+
+session = Session(sys.modules[__name__])
+vision = Vision(sys.modules[__name__])
+check, confirm, progress, sleep = session.check, session.confirm, session.progress, ctl.sleep
 
 HOME = os.path.expanduser("~")
 SHOT_DIR = os.path.join(HOME, ".pi", "agent", "computer-use", "shots")
-SETTINGS_PATH = os.path.join(HOME, ".pi", "agent", "computer-use", "settings.json")
+SETTINGS_PATH = os.getenv('PI_COMPUTER_USE_SETTINGS') or os.path.join(HOME, '.pi','agent','computer-use','settings.json')
 
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -95,31 +103,50 @@ def _overlay_enabled():
     return bool(cfg.get("enabled", True))
 
 
-def overlay_show(duration_ms=None, cfg_override=None):
+def overlay_show(duration_ms=None, cfg_override=None, wait_visible=False):
     """Show the agent-active frame for duration_ms (auto-hides)."""
     if not _overlay_enabled():
         return False
     cfg = dict(load_settings().get("overlay") or {})
     if cfg_override:
         cfg.update(cfg_override)
-    ms = int(duration_ms if duration_ms is not None else cfg.get("durationMs", 4000))
+    # agent_end hides the overlay; this is a fallback for hosts missing that event.
+    ms = int(duration_ms if duration_ms is not None else cfg.get('turnTimeoutMs', 150000))
     try:
         with _OVERLAY_LOCK:
+            if ctl.cancel.is_set() or ctl.closed:
+                return False
             proc = _ensure_overlay_proc(cfg)
-            proc.stdin.write(json.dumps({"cmd": "show", "ms": ms, "cfg": cfg}) + "\n")
+            token = str(time.monotonic_ns()) if wait_visible else None
+            proc.stdin.write(json.dumps({'cmd':'show','ms':ms,'cfg':cfg,'ready':token})+'\n')
             proc.stdin.flush()
+        if token:
+            deadline = time.monotonic()+2
+            while time.monotonic()<deadline and proc.poll() is None:
+                ctl.check()
+                if getattr(proc,'visible_token',None)==token:
+                    return True
+                ctl.sleep(.02)
+            return False
         return True
     except Exception:
         return False
 
 
 def overlay_hide():
+    global _OVERLAY
     try:
         with _OVERLAY_LOCK:
             proc = _OVERLAY
             if proc and proc.poll() is None:
-                proc.stdin.write(json.dumps({"cmd": "hide"}) + "\n")
+                abort = ctl.cancel.is_set() or ctl.closed
+                if abort:
+                    _OVERLAY = None
+                proc.stdin.write(json.dumps({'cmd':'abort' if abort else 'hide'})+'\n')
                 proc.stdin.flush()
+                if abort:
+                    proc.stdin.close()
+                    threading.Thread(target=proc.wait,daemon=True).start()
     except Exception:
         pass
 
@@ -159,10 +186,16 @@ def _ensure_overlay_proc(cfg):
     overlay_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "overlay.py")
     _OVERLAY = subprocess.Popen(
         [sys.executable, overlay_py],
-        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         text=True, encoding="utf-8",
     )
-    return _OVERLAY
+    proc = _OVERLAY
+    def read_ready():
+        with proc.stdout:
+            for line in proc.stdout:
+                proc.visible_token = line.strip()
+    threading.Thread(target=read_ready,daemon=True).start()
+    return proc
 
 
 # ============================== helpers ==============================
@@ -179,8 +212,8 @@ def load_pyautogui():
     global _PG
     if _PG is None:
         import pyautogui
-        pyautogui.FAILSAFE = False
-        pyautogui.PAUSE = 0.02
+        pyautogui.FAILSAFE = True
+        pyautogui.PAUSE = 0.005
         _PG = pyautogui
     return _PG
 
@@ -218,7 +251,7 @@ def sleep_ms(value, default=0):
     except Exception:
         ms = default
     if ms > 0:
-        time.sleep(min(ms, 30000) / 1000.0)
+        sleep(min(ms, 30000) / 1000.0)
 
 
 # ============================== clipboard ==============================
@@ -266,22 +299,29 @@ def set_clipboard_text(text):
     h = kernel32.GlobalAlloc(0x0002, size)
     if not h:
         return False
-    p = kernel32.GlobalLock(h)
-    ctypes.memmove(p, buf, size)
-    kernel32.GlobalUnlock(h)
-    if not open_clipboard():
-        return False
     try:
-        user32.EmptyClipboard()
-        user32.SetClipboardData(CF_UNICODETEXT, h)
+        p = kernel32.GlobalLock(h)
+        if not p:
+            return False
+        ctypes.memmove(p,buf,size)
+        kernel32.GlobalUnlock(h)
+        if not open_clipboard():
+            return False
+        try:
+            if not user32.EmptyClipboard() or not user32.SetClipboardData(CF_UNICODETEXT,h):
+                return False
+            h = None  # Windows owns this block now
+            return True
+        finally:
+            user32.CloseClipboard()
     finally:
-        user32.CloseClipboard()
-    return True
+        if h:
+            kernel32.GlobalFree(ctypes.c_void_p(h))
 
 
 # ============================== action log + coordinate anchors ==============================
 
-_LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "actions.log")
+_LOG_PATH = os.path.join(os.path.dirname(SHOT_DIR), 'actions-v2.log')
 
 
 def log_begin(request_id, source="act"):
@@ -294,7 +334,7 @@ def log_step(log, entry):
     try:
         os.makedirs(os.path.dirname(_LOG_PATH), exist_ok=True)
         with open(_LOG_PATH, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            fh.write(json.dumps({'id':log['id'],'ts':time.strftime('%Y-%m-%d %H:%M:%S'),**entry},ensure_ascii=False)+'\n')
     except Exception:
         pass
 
@@ -400,8 +440,7 @@ def resolve_window(target):
     text = str(target).strip()
     if text.isdigit():
         hwnd = int(text)
-        return {"hwnd": hwnd, "title": "", "pid": 0, "rect": window_rect(hwnd),
-                "minimized": False, "focused": False, "visible": True}
+        return next((w for w in enum_windows() if w['hwnd'] == hwnd), None)
     needle = text.lower()
     wins = enum_windows(include_hidden=True)
     exact = [w for w in wins if w["title"].strip().lower() == needle]
@@ -417,8 +456,6 @@ def resolve_window(target):
 
 def focus_window(hwnd):
     h = ctypes.c_void_p(hwnd)
-    user32.ShowWindow(h, 5)
-    user32.ShowWindow(h, 9)
     if user32.IsIconic(h):
         user32.ShowWindow(h, 9)
     fg = user32.GetForegroundWindow()
@@ -483,32 +520,23 @@ def _ocr_bitmap(img):
     return res
 
 
+def _ocr_worker(img, origin, timeout=6.0):
+    from ocr_service import service
+    return service.read(img, origin, timeout, check)
+
+
+def title_lines(img, origin, timeout=3.0):
+    return _ocr_worker(img, origin, timeout)
+
+
 def ocr_lines(img, origin=(0, 0), min_conf=None):
-    """OCR a PIL image; return [{text,x,y,w,h}] in screen coordinates."""
-    res = _ocr_bitmap(img)
-    ox, oy = origin
-    items = []
-    for line in res.lines:
-        words = list(line.words)
-        if not words:
-            continue
-        rects = [w.bounding_rect for w in words]
-        x0 = min(r.x for r in rects)
-        y0 = min(r.y for r in rects)
-        x1 = max(r.x + r.width for r in rects)
-        y1 = max(r.y + r.height for r in rects)
-        text = line.text.replace(" ", "")
-        if not text:
-            continue
-        items.append({"text": text,
-                      "x": int(round(x0 + ox)), "y": int(round(y0 + oy)),
-                      "w": int(round(x1 - x0)), "h": int(round(y1 - y0))})
-    return items
+    """OCR a PIL image via the isolated worker; return [{text,x,y,w,h}]."""
+    return _ocr_worker(img, origin, timeout=6.0)
 
 
 def ocr_find(img, query, origin=(0, 0)):
     """Find OCR boxes containing query. Exact matches first, then shortest text."""
-    needle = query.lower()
+    needle = query.lower().replace(' ','')
     items = ocr_lines(img, origin)
     hits = [it for it in items if needle in it["text"].lower()]
     if not hits:
@@ -533,7 +561,7 @@ def uia_find(target, text, timeout=0.8):
             return None
         try:
             name = ctrl.Name or ""
-            if needle in name.lower():
+            if depth and needle in name.lower() and ctrl.IsEnabled and not ctrl.IsOffscreen and not ctrl.IsPassword:
                 r = ctrl.BoundingRectangle
                 if r.right > r.left and r.bottom > r.top:
                     return {"x": int(r.left), "y": int(r.top),
@@ -549,21 +577,10 @@ def uia_find(target, text, timeout=0.8):
         return None
 
     try:
-        root = auto.GetRootControl()
-        wins = root.GetChildren()
-        target_low = (target or "").lower()
-        cands = []
-        for w in wins:
-            try:
-                nm = (w.Name or "").lower()
-                if not target_low or target_low in nm:
-                    cands.append(w)
-            except Exception:
-                continue
-        for w in cands:
-            hit = walk(w)
-            if hit:
-                return hit
+        win = resolve_window(target) if target else None
+        hwnd = win['hwnd'] if win else user32.GetForegroundWindow()
+        if hwnd:
+            return walk(auto.ControlFromHandle(hwnd))
     except Exception:
         pass
     return None
@@ -626,6 +643,9 @@ def grab_region(args):
                 m["virtual_y"] + m["virtual_height"])
         origin = [m["virtual_x"], m["virtual_y"]]
 
+    ctl.check()
+    if not 0 < bbox[2]-bbox[0] <= 32768 or not 0 < bbox[3]-bbox[1] <= 32768 or (bbox[2]-bbox[0])*(bbox[3]-bbox[1]) > 64000000:
+        raise ValueError('invalid capture dimensions')
     img = ImageGrab.grab(bbox=bbox, all_screens=True)
     return img, origin, win
 
@@ -635,10 +655,8 @@ def capture(args):
     src_w, src_h = img.size
     text_lines = ocr_lines(img, origin) if args.get("ocr") else None
 
-    if args.get("grid"):
-        img = draw_grid(img, step=int(args.get("grid_step", 100)))
-
-    max_dim = int(args.get("max_dim", 1600))
+    raw = img.copy()
+    max_dim = max(128,min(4096,int(args.get('max_dim', 1400))))
     scale = 1.0
     if max(src_w, src_h) > max_dim:
         scale = max_dim / float(max(src_w, src_h))
@@ -648,18 +666,19 @@ def capture(args):
     if img.mode not in ("RGB", "L"):
         img = img.convert("RGB")
 
-    os.makedirs(SHOT_DIR, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
-    path = args.get("save_path") or os.path.join(SHOT_DIR, f"shot-{stamp}.jpg")
-    if path.lower().endswith(".png"):
-        img.save(path, "PNG")
-    else:
-        img.save(path, "JPEG", quality=int(args.get("quality", 82)))
+    if args.get('grid'):
+        img = draw_grid(img, step=max(20,int(args.get('grid_step',100))))
+    ctl.check()
+    path = None
+    if args.get('save'):
+        os.makedirs(SHOT_DIR,exist_ok=True)
+        path = os.path.join(SHOT_DIR, f'shot-{time.time_ns()}.jpg')
+        img.save(path, 'JPEG', quality=85)
 
     disp_w, disp_h = img.size
     factor = src_w / float(disp_w)
     note = (f"Screenshot {disp_w}x{disp_h} px; region origin screen ({origin[0]},{origin[1]}), "
-            f"area {src_w}x{src_h} px. screen = origin + image xy * {factor:.4f}.")
+            f"area {src_w}x{src_h} px. Use frame_id and image pixels without scaling.")
     if args.get("grid"):
         note += f" Red grid = {int(args.get('grid_step', 100))} px in image px."
     res = {
@@ -674,6 +693,8 @@ def capture(args):
         "window": win["title"] if win else None,
         "note": note,
     }
+    res.update(vision.register(raw,origin,win,img.size))
+    res['data'] = encode(img,args.get('quality',82))
     if text_lines is not None:
         res["ocr_lines"] = [f'{it["text"]} @({it["x"]},{it["y"]})' for it in text_lines]
     return res
@@ -730,19 +751,43 @@ def parse_combo(combo):
 
 def apply_modifiers(pg, modifiers):
     held = []
-    for m in modifiers or []:
-        k = norm_key(m)
-        if k:
+    try:
+        for m in modifiers or []:
+            k = norm_key(m)
+            if k not in ('ctrl','shift','alt','winleft','winright'):
+                raise ValueError('not a modifier')
+            check()
             pg.keyDown(k)
             held.append(k)
-            time.sleep(0.02)
-    return held
+        return held
+    except BaseException:
+        release_modifiers(pg, held)
+        raise
 
 
 def release_modifiers(pg, held):
     for k in reversed(held):
-        pg.keyUp(k)
-        time.sleep(0.01)
+        pg.platformModule._keyUp(k)  # cleanup must work even at a fail-safe corner
+
+
+def glide(pg,x,y,duration):
+    sx,sy = cursor_pos()
+    # Track elapsed time so Windows timer jitter does not compound across frames.
+    started = time.monotonic()
+    while True:
+        check()
+        elapsed = time.monotonic() - started
+        t = min(1., elapsed / duration) if duration > 0 else 1.
+        t = t*t*(3-2*t)
+        pg.moveTo(round(sx+(x-sx)*t),round(sy+(y-sy)*t),_pause=False)
+        if t >= 1:
+            return
+        sleep(min(1/90, duration-elapsed))
+
+
+def release_button(pg,button):
+    x,y = cursor_pos()
+    pg.platformModule._mouseUp(x,y,button)
 
 
 def do_move(a):
@@ -751,26 +796,44 @@ def do_move(a):
     if x is None or y is None:
         raise RuntimeError("x and y are required")
     duration = float(a.get("duration_ms", 0)) / 1000.0
-    if duration > 0:
-        pg.moveTo(int(x), int(y), duration=duration)
-    else:
-        pg.moveTo(int(x), int(y))
+    glide(pg,int(x),int(y),duration)
     sleep_ms(a.get("delay_ms"), 0)
     return {"cursor": list(cursor_pos())}
 
 
 def _click_at(x, y, button="left", clicks=1, interval_ms=90, modifiers=None):
+    session.stage('prepare_mouse','正在准备鼠标')
     pg = load_pyautogui()
-    pg.moveTo(int(x), int(y))
-    time.sleep(0.02)
+    check()
+    if ctl.active:
+        overlay_show(cfg_override={'target':[int(x)-16,int(y)-16,32,32],'intent':session.intent or '点击目标'})
+    session.stage('move','正在移动鼠标')
+    sx, sy = cursor_pos()
+    distance = ((x-sx)**2 + (y-sy)**2)**.5
+    # Visible eased motion: never teleport, but keep large jumps responsive.
+    duration = max(.22, min(.45, .14 + distance * .00022)) if distance > 3 else 0
+    glide(pg, int(x), int(y), duration)
+    sleep(.025)
     held = apply_modifiers(pg, modifiers)
     try:
-        for i in range(max(1, clicks)):
+        for i in range(max(1,min(3,clicks))):
+            check()
+            if session.guard and vision.desktop.hit(int(x),int(y)) != session.guard:
+                raise Halt('目标不属于前台窗口，请先聚焦该窗口')
+            if tuple(cursor_pos()) != (int(x),int(y)):
+                raise Halt('光标已移动，未点击')
+            session.stage('dispatch','正在发送点击')
+            check()
             pg.mouseDown(button=button)
-            time.sleep(0.015)
-            pg.mouseUp(button=button)
+            try:
+                sleep(.015)
+            finally:
+                release_button(pg,button)
+            session.stage('released','已发送点击，等待页面响应')
+            if ctl.active:
+                overlay_show(cfg_override={'click':[int(x),int(y)],'intent':session.intent or '点击'})
             if i < clicks - 1:
-                time.sleep(interval_ms / 1000.0)
+                sleep(interval_ms / 1000.0)
     finally:
         release_modifiers(pg, held)
     return cursor_pos()
@@ -799,13 +862,13 @@ def do_drag(a):
     duration = float(a.get("duration_ms", 400)) / 1000.0
     held = apply_modifiers(pg, a.get("modifiers"))
     try:
-        pg.moveTo(int(a["from_x"]), int(a["from_y"]))
-        time.sleep(0.04)
+        glide(pg,int(a['from_x']),int(a['from_y']),0)
+        check()
         pg.mouseDown(button=button)
-        time.sleep(0.04)
-        pg.moveTo(int(a["to_x"]), int(a["to_y"]), duration=duration, tween=pg.easeInOutQuad)
-        time.sleep(0.05)
-        pg.mouseUp(button=button)
+        try:
+            glide(pg,int(a['to_x']),int(a['to_y']),duration)
+        finally:
+            release_button(pg,button)
     finally:
         release_modifiers(pg, held)
     sleep_ms(a.get("delay_ms"), 50)
@@ -819,6 +882,7 @@ def do_scroll(a):
     if x is not None and y is not None:
         pg.moveTo(int(x), int(y))
         time.sleep(0.02)
+    check()
     amount = int(a.get("amount", a.get("clicks", 3)))
     direction = a.get("direction", "down")
     if direction not in ("up", "down", "left", "right"):
@@ -846,24 +910,29 @@ def do_type(a):
     if method == "auto":
         method = "paste" if any(ord(ch) > 127 for ch in text) else "type"
     if method == "type":
-        pg.write(text, interval=float(a.get("interval_ms", 6)) / 1000.0)
+        for char in text:
+            check()
+            pg.write(char,_pause=False)
+            sleep(float(a.get('interval_ms',6))/1000)
     else:
         prev = get_clipboard_text()
-        if not set_clipboard_text(text):
+        check()
+        if prev is None or not set_clipboard_text(text):
             raise RuntimeError("could not set clipboard")
-        time.sleep(0.04)
-        pg.hotkey("ctrl", "v")
-        time.sleep(float(a.get("delay_ms", 90)) / 1000.0)
-        if a.get("restore_clipboard", True) and prev is not None:
-            time.sleep(0.15)
-            set_clipboard_text(prev)
-    if a.get("press_enter"):
-        time.sleep(0.03)
+        try:
+            check()
+            pg.hotkey('ctrl','v')
+            sleep(.12)
+        finally:
+            if get_clipboard_text() == text:
+                set_clipboard_text(prev or '')
+    if a.get('press_enter'):
+        sleep(.03)
+        check()
         pg.press("enter")
     sleep_ms(a.get("delay_ms"), 40)
     return {"typed": {"length": len(text), "method": method,
-                      "press_enter": bool(a.get("press_enter")),
-                      "preview": text[:60]}}
+                      'press_enter': bool(a.get('press_enter'))}}
 
 
 def do_key(a):
@@ -877,18 +946,18 @@ def do_key(a):
         keys = parse_combo(combo)
         if not keys:
             continue
-        if len(keys) == 1:
-            pg.press(keys[0])
-        else:
-            for k in keys[:-1]:
-                pg.keyDown(k)
-                time.sleep(0.015)
+        check()
+        dangerous = load_settings().get('dangerKeys',[]) + ['delete','shift+delete','ctrl+enter','alt+f4','ctrl+w']
+        if any(set(parse_combo(k)) <= set(keys) for k in dangerous):
+            confirm('按键：' + '+'.join(keys))
+        held = apply_modifiers(pg,keys[:-1])
+        try:
+            check()
             pg.press(keys[-1])
-            for k in reversed(keys[:-1]):
-                pg.keyUp(k)
-                time.sleep(0.012)
-        pressed.append("+".join(keys))
-        time.sleep(float(a.get("interval_ms", 60)) / 1000.0)
+        finally:
+            release_modifiers(pg,held)
+        pressed.append('+'.join(keys))
+        sleep(float(a.get('interval_ms',60))/1000)
     sleep_ms(a.get("delay_ms"), 40)
     return {"pressed": pressed}
 
@@ -924,8 +993,7 @@ def do_window(a):
         time.sleep(0.08)
         return {"window": win["title"], "state": "restored", "rect": window_rect(win["hwnd"])}
     if action == "close":
-        if not a.get("confirm"):
-            raise RuntimeError("closing a window needs confirm: true")
+        check()
         user32.PostMessageW(hwnd, 0x0010, 0, 0)
         time.sleep(0.08)
         return {"window": win["title"], "state": "close requested"}
@@ -955,17 +1023,11 @@ def do_clipboard(a):
 
 def do_wait(a):
     ms = min(int(a.get("ms", 400)), 30000)
-    time.sleep(ms / 1000.0)
+    sleep(ms / 1000.0)
     return {"waited_ms": ms}
 
 
-class NeedsConfirmation(Exception):
-    def __init__(self, label, index):
-        self.label = label
-        self.index = index
-
-
-def do_click_text(a, index=0):
+def do_click_text(a):
     """Locate text by UIA then OCR on the target window/region, click its center.
 
     Extra options:
@@ -977,9 +1039,8 @@ def do_click_text(a, index=0):
     text = a.get("text")
     if not text:
         raise RuntimeError("text is required")
-    settings = load_settings()
-    source = a.get("source", "auto")
-    target_win = a.get("window")
+    source = a.get('source','auto')
+    target_win = a.get('window') or (str(session.guard) if session.guard else None)
     img, origin, win = grab_region({"window": target_win, "region": a.get("region"),
                                    "focus": a.get("focus", True)})
 
@@ -993,7 +1054,7 @@ def do_click_text(a, index=0):
         hits = []
 
     box = None
-    if source in ("auto", "uia") and not within:
+    if source in ('auto','uia') and not within and not a.get('index') and not a.get('near'):
         box = uia_find(target_win, text)
     if box is None and source in ("auto", "ocr"):
         if not within:
@@ -1013,10 +1074,12 @@ def do_click_text(a, index=0):
         raise RuntimeError(f'text not found: {text}{detail}')
 
     label = box["text"]
-    if not a.get("confirmed"):
-        for word in settings.get("confirmText", []):
-            if word and word in label:
-                raise NeedsConfirmation(label, index)
+    if session.sensitive(label) or a.get('offset_x') or a.get('offset_y'):
+        confirm('点击：'+label)
+        current = grab_region({'region':[box['x'],box['y'],box['w'],box['h']]})[0]
+        bx,by = box['x']-origin[0],box['y']-origin[1]
+        if current.tobytes() != img.crop((bx,by,bx+box['w'],by+box['h'])).tobytes():
+            raise Halt('确认期间目标已发生变化，请重新观察')
 
     cx = box["x"] + box["w"] // 2
     cy = box["y"] + box["h"] // 2
@@ -1085,11 +1148,15 @@ def _subst(value, item):
 # ============================== commands ==============================
 
 def cmd_info(_a):
+    from importlib.util import find_spec
+    from browser import browser_channel
+    missing = [k for k in ('numpy','PIL','winsdk','uiautomation','pyautogui','playwright','tkinter') if not find_spec(k)]
     m = screen_metrics()
     wins = enum_windows()
     fg = [w for w in wins if w["focused"]]
-    return {"ok": True, "screen": m, "dpi_scale": dpi_scale(),
-            "cursor": list(cursor_pos()), "foreground": fg[0] if fg else None,
+    return {'ok':not missing,'version':'2.0.13','python':sys.version.split()[0],'missing':missing,
+            'browser':browser_channel() or 'playwright-chromium','screen':m,'dpi_scale':dpi_scale(),
+            'cursor':list(cursor_pos()), 'foreground_hwnd':fg[0]['hwnd'] if fg else None,
             "windows": len(wins)}
 
 
@@ -1117,67 +1184,87 @@ def do_wait_for(a):
     if not text:
         raise RuntimeError("text is required")
     timeout = float(a.get("timeout_ms", 3000)) / 1000.0
-    interval = float(a.get("interval_ms", 150)) / 1000.0
+    interval = max(.001, min(2.0, float(a.get("interval_ms", 150)) / 1000.0))
     vanish = bool(a.get("vanish"))
-    started = time.time()
-    last = None
-    while time.time() - started < timeout:
-        img, origin, _ = grab_region({"window": a.get("window"), "focus": False,
-                                      "region": a.get("region")})
-        within = a.get("within")
+    target = {"window": a.get("window"), "focus": False, "region": a.get("region")}
+    within = a.get("within")
+    if within:
+        x, y, w, h = map(int, within)
+    started = last_report = time.monotonic()
+    deadline = started + timeout
+    previous = None
+    samples = 0
+    while (tick := time.monotonic()) < deadline:
+        check()
+        img, origin, _ = grab_region(target)
+        check()
         if within:
-            x, y, w, h = [int(v) for v in within]
-            crop = img.crop((x - origin[0], y - origin[1], x - origin[0] + w, y - origin[1] + h))
-            hits = ocr_find(crop, text, (x, y))
-        else:
-            hits = ocr_find(img, text, origin)
-        present = bool(hits)
-        last = present
-        if (not vanish and present) or (vanish and not present):
-            return {"wait_for": text, "found": present,
-                    "elapsed_ms": int((time.time() - started) * 1000)}
-        time.sleep(interval)
-    return {"wait_for": text, "found": bool(last), "timed_out": True,
-            "elapsed_ms": int((time.time() - started) * 1000)}
+            left, top = x - origin[0], y - origin[1]
+            img = img.crop((left, top, left + w, top + h))
+            origin = (x, y)
+        # Only the immediately preceding, unsuccessful search is reusable.
+        frame = (tuple(origin), img.mode, img.size, img.tobytes())
+        if frame != previous:
+            if time.monotonic() >= deadline:
+                break
+            present = bool(ocr_find(img, text, origin))
+            check()
+            if present != vanish:
+                return {"wait_for": text, "found": present,
+                        "elapsed_ms": round((time.monotonic() - started) * 1000)}
+            previous = frame
+        del frame, img
+        samples += 1
+        now = time.monotonic()
+        if last_report + 1 <= now < deadline:
+            session.stage('wait_for', f'等待文字条件，已检查 {samples} 帧')
+            last_report = now
+        remaining = min(deadline, tick + interval) - time.monotonic()
+        if remaining > 0:
+            sleep(remaining)
+    raise TimeoutError('wait_for 条件未满足')
 
 
 def do_wait_idle(a):
     """Wait until the screen stops changing (page load / animation settle)."""
     import numpy as np
-    stable_ms = int(a.get("stable_ms", 300))
+    stable = max(0, float(a.get("stable_ms", 300))) / 1000.0
     timeout = float(a.get("timeout_ms", 4000)) / 1000.0
-    interval = float(a.get("interval_ms", 120)) / 1000.0
+    interval = max(.001, min(2.0, float(a.get("interval_ms", 120)) / 1000.0))
     threshold = float(a.get("threshold", 2.0))
-    started = time.time()
+    target = {"window": a.get("window"), "focus": False, "region": a.get("region")}
+    started = last_report = time.monotonic()
+    deadline = started + timeout
     prev = None
-    stable_since = None
-
-    def sample():
-        img, _, _ = grab_region({"window": a.get("window"), "focus": False,
-                                 "region": a.get("region")})
-        small = img.convert("L").resize((160, 90))
-        return np.asarray(small, dtype=np.int16)
-
-    while time.time() - started < timeout:
-        cur = sample()
-        if prev is None:
-            prev = cur
-            stable_since = time.time()
-        else:
-            diff = float(np.abs(cur - prev).mean())
-            prev = cur
-            if diff <= threshold:
-                if stable_since is None:
-                    stable_since = time.time()
-                elif (time.time() - stable_since) * 1000 >= stable_ms:
-                    return {"waited_idle_ms": int((time.time() - started) * 1000)}
-            else:
-                stable_since = time.time()
-        time.sleep(interval)
-    return {"waited_idle_ms": int((time.time() - started) * 1000), "timed_out": True}
+    samples = 0
+    while (tick := time.monotonic()) < deadline:
+        check()
+        img, _, _ = grab_region(target)
+        cur = np.asarray(img.convert("L").resize((160, 90)), dtype=np.int16)
+        check()
+        now = time.monotonic()
+        if prev is None or np.abs(cur - prev).mean() > threshold:
+            stable_at = now + stable
+        elif now >= stable_at:
+            return {"waited_idle_ms": round((now - started) * 1000)}
+        prev = cur
+        samples += 1
+        if last_report + 1 <= now < deadline:
+            session.stage('wait_idle', f'等待画面稳定，已检查 {samples} 帧')
+            last_report = now
+        # Confirm stability with a fresh frame exactly when the window expires.
+        wake = min(deadline, tick + interval)
+        if stable_at > now:
+            wake = min(wake, stable_at)
+        remaining = wake - time.monotonic()
+        if remaining > 0:
+            sleep(remaining)
+    raise TimeoutError('画面尚未稳定')
 
 
 ACTIONS = {
+    'click_ref': vision.click_ref,
+    'fill_ref': vision.fill_ref,
     "click": do_click,
     "click_text": do_click_text,
     "move": do_move,
@@ -1222,42 +1309,36 @@ def cmd_act(a):
 
     continue_on_error = bool(a.get("continue_on_error"))
     retries_cfg = a.get("retries") or {}
-    shift_anchor = [None]
+    session.count = 0
     request_id = str(a.get("request_id") or f"act-{int(time.time() * 1000)}")
     alog = log_begin(request_id, a.get("source", "act"))
+    session.action_log = alog
+    session.started = time.monotonic()
     log_step(alog, {"kind": "begin", "steps": len(steps), "continue_on_error": continue_on_error,
-                    "window": a.get("window"), "request": request_id})
-
-    if a.get("overlay", True):
-        try:
-            overlay_show(int(a.get("overlay_ms") or 0) or None, a.get("overlay_cfg"))
-        except Exception:
-            pass
+                    'request': request_id})
 
     def call_step(kind, payload, label):
         fn = ACTIONS.get(kind)
         if fn is None:
             raise RuntimeError(f"unknown type {kind!r}")
-        attempts = max(1, int(retries_cfg.get(kind, retries_cfg.get("*", 1))))
-        last_exc = None
+        attempts = 1
+        if kind in ('wait_for','wait_idle'):
+            attempts = min(3,max(1,int(retries_cfg.get(kind,retries_cfg.get('*',1)))))
         for attempt in range(attempts):
+            check()
             try:
-                args = payload
-                if shift_anchor[0] is not None and kind in ("click", "move", "drag", "scroll"):
-                    shifted, delta = _shifted_args(payload, shift_anchor[0])
-                    if shifted is not None:
-                        args = shifted
-                        log_step(alog, {"kind": "shift", "step": label, "type": kind, "delta": delta})
-                if kind == "click_text":
-                    return fn(args, label)
-                return fn(args) or {}
-            except NeedsConfirmation:
-                raise
-            except Exception as exc:
-                last_exc = exc
-                if attempt < attempts - 1:
-                    time.sleep(0.15)
-        raise last_exc
+                session.stage('action','正在执行 '+kind)
+                result = fn(payload) or {}
+                session.stage('action_done','动作已返回，等待回执')
+                if kind == 'window' and payload.get('action') != 'list':
+                    if result.get('focused') is False:
+                        raise Halt('窗口未获得焦点')
+                    session.guard = user32.GetForegroundWindow()
+                return result
+            except TimeoutError:
+                if attempt+1 == attempts:
+                    raise
+                sleep(.15)
 
     def run_steps(steps_list, prefix):
         sub_results = []
@@ -1265,6 +1346,7 @@ def cmd_act(a):
         sub_ok = True
         i = 0
         while i < len(steps_list):
+            check()
             step = steps_list[i]
             label = f"{prefix}{i}"
             if not isinstance(step, dict):
@@ -1277,7 +1359,18 @@ def cmd_act(a):
                 continue
 
             kind = step.get("type")
-            payload = {k: v for k, v in step.items() if k != "type"}
+            payload = {k:v for k,v in step.items() if k not in ('type','confirm','confirmed')}
+            try:
+                session.begin_step(kind,payload,f'{prefix}{i+1}/{len(steps_list)}')
+            except Exception as exc:
+                log_step(alog,{'kind':'preflight_error','step':label,'type':kind,'exception':type(exc).__name__})
+                raise Halt(f'执行前校验失败，未派发 {kind}：{exc}') from exc
+            if kind in ('click_text','wait_for','wait_idle'):
+                if a.get('window'):
+                    payload['window'] = a['window']
+                payload['focus'] = False
+            if kind in ('loop','repeat') and (len(step.get('items') or []) > 500 or int(step.get('count',1)) > 500):
+                raise Halt('循环上限为 500')
 
             if kind in ("if", "loop", "repeat"):
                 try:
@@ -1301,9 +1394,6 @@ def cmd_act(a):
                             its.append({"item": item, "ok": sub["ok"], "steps": sub["steps"]})
                             if not sub["ok"]:
                                 loop_ok = False
-                                if sub.get("needs_confirmation"):
-                                    return {"ok": False, "steps": sub_results + [{"step": label, "type": "loop", "ok": False, "iterations": its}],
-                                            "errors": sub_errors, "needs_confirmation": sub["needs_confirmation"]}
                                 sub_errors.extend(sub.get("errors", []))
                                 if not continue_on_error:
                                     break
@@ -1323,9 +1413,6 @@ def cmd_act(a):
                             its.append({"iteration": n + 1, "ok": sub["ok"], "steps": sub["steps"]})
                             if not sub["ok"]:
                                 rep_ok = False
-                                if sub.get("needs_confirmation"):
-                                    return {"ok": False, "steps": sub_results + [{"step": label, "type": "repeat", "ok": False, "iterations": its}],
-                                            "errors": sub_errors, "needs_confirmation": sub["needs_confirmation"]}
                                 sub_errors.extend(sub.get("errors", []))
                                 if not continue_on_error:
                                     break
@@ -1341,9 +1428,6 @@ def cmd_act(a):
 
                     if not sub_results[-1].get("ok"):
                         sub_ok = False
-                        if sub.get("needs_confirmation"):
-                            return {"ok": False, "steps": sub_results, "errors": sub_errors,
-                                    "needs_confirmation": sub["needs_confirmation"]}
                         sub_errors.extend(sub.get("errors", []))
                         if not continue_on_error:
                             return {"ok": False, "steps": sub_results, "errors": sub_errors}
@@ -1370,7 +1454,8 @@ def cmd_act(a):
                     sx, sy = payload.get("x"), payload.get("y")
                     found = False
                     n = 0
-                    for n in range(max_scrolls):
+                    for n in range(min(max_scrolls,100)):
+                        check()
                         img, origin, _ = grab_region({"window": a.get("window"), "focus": False,
                                                       "region": a.get("region")})
                         hits = ocr_find(img, text, origin)
@@ -1379,7 +1464,7 @@ def cmd_act(a):
                             break
                         do_scroll({"direction": direction, "amount": amount, "x": sx, "y": sy,
                                    "delay_ms": payload.get("delay_ms", 250)})
-                        time.sleep(float(payload.get("settle_ms", 150)) / 1000.0)
+                        sleep(float(payload.get('settle_ms',150))/1000)
                     res = {"scrolled_to": text, "found": found, "scrolls": n + 1}
                     if not found and not payload.get("optional"):
                         raise RuntimeError(f"scroll_to: {text} not found after {max_scrolls} scrolls")
@@ -1396,55 +1481,55 @@ def cmd_act(a):
                     continue
 
             try:
-                res = call_step(kind, payload, label)
-                sub_results.append({"step": label, "type": kind, "ok": True, **res})
-                if isinstance(res, dict) and res.get("anchor"):
-                    shift_anchor[0] = res["anchor"]
-                log_step(alog, {"kind": "step", "step": label, "type": kind, "ok": True,
-                                "result": {k: v for k, v in (res or {}).items() if k != "anchor"}})
-            except NeedsConfirmation as nc:
-                sub_results.append({"step": label, "type": kind, "ok": False,
-                                    "needs_confirmation": nc.label})
-                log_step(alog, {"kind": "need_confirm", "step": label, "type": kind, "label": nc.label})
-                return {"ok": False, "steps": sub_results, "errors": sub_errors,
-                        "needs_confirmation": {"index": nc.index, "label": nc.label}}
+                res = vision.run(kind,payload,lambda p: call_step(kind,p,label))
+                res.pop('anchor',None)
+                sub_results.append({'step':label,'type':kind,'ok':True,**res})
+                ctl.last = label
+                # The final screenshot is already streamed by the host.
+                if (prefix or i+1 < len(steps_list) or not a.get('screenshot',True)) and kind not in ('wait','wait_idle','wait_for'):
+                    session.preview_frame(f'{prefix}{i+1}/{len(steps_list)}')
+                log_step(alog, {'kind':'step','step':label,'type':kind,'ok':True})
             except Exception as exc:
                 sub_ok = False
                 err = f"step {label} ({kind}): {exc}"
                 sub_errors.append(err)
                 sub_results.append({"step": label, "type": kind, "ok": False, "error": str(exc)})
-                log_step(alog, {"kind": "step", "step": label, "type": kind, "ok": False, "error": str(exc)})
+                log_step(alog, {'kind':'step','step':label,'type':kind,'ok':False})
+                if payload.get('expect') or payload.get('frame_id') or payload.get('ref'):
+                    raise Halt(err+'；请重新观察，禁止重试写入')
                 if not continue_on_error:
                     return {"ok": False, "steps": sub_results, "errors": sub_errors}
             i += 1
         return {"ok": sub_ok, "steps": sub_results, "errors": sub_errors}
 
-    outcome = run_steps(steps, "")
+    try:
+        outcome = run_steps(steps, '')
+    except Halt as exc:
+        log_step(alog,{'kind':'interrupted' if ctl.cancel.is_set() else 'halt','stage':session.last_stage,'state':ctl.state,'reason':ctl.stop_reason})
+        ctl.check()
+        outcome = {'ok':False,'steps':[],'errors':[str(exc)]}
     results = outcome.get("steps", [])
     errors = outcome.get("errors", [])
-    needs = outcome.get("needs_confirmation")
     ok = bool(outcome.get("ok"))
 
-    payload = {"ok": ok, "steps": results}
+    payload = {'ok':ok,'steps':results,'last_completed':ctl.last}
     if errors:
         payload["error"] = errors[0]
         payload["errors"] = errors
-    if needs:
-        payload["needs_confirmation"] = needs
-        payload["remaining"] = max(0, len(steps) - int(str(needs.get("index", "0")).split(".")[-1]))
-
-    if a.get("screenshot", True) and (ok or continue_on_error):
+    if a.get('screenshot',True):
         shot_args = {k: a[k] for k in ("max_dim", "quality", "window", "region",
                                        "save_path", "grid", "grid_step", "ocr") if k in a}
         shot_args.setdefault("focus", False)
         if a.get("settle_ms") is not None:
-            time.sleep(float(a["settle_ms"]) / 1000.0)
+            sleep(float(a['settle_ms'])/1000)
         try:
             shot = capture(shot_args)
             shot.pop("ok", None)
             payload["screenshot"] = shot
         except Exception as exc:
-            payload["screenshot_error"] = str(exc)
+            payload['screenshot_error'] = str(exc)
+            if not ok and a.get('window') and not ctl.cancel.is_set():
+                payload['screenshot_error'] += '; target unavailable, full-screen fallback disabled for privacy'
 
     log_step(alog, {"kind": "end", "request": request_id, "ok": ok,
                     "failed": sum(1 for r in results if r.get("ok") is False)})
@@ -1466,7 +1551,8 @@ def cmd_log(a):
     lines = []
     try:
         with open(_LOG_PATH, encoding="utf-8") as fh:
-            lines = fh.read().splitlines()[-limit:]
+            from collections import deque
+            lines = list(deque(fh,maxlen=max(1,min(limit,500))))
     except Exception:
         lines = []
     entries = []
@@ -1523,35 +1609,11 @@ def handle(command, args):
 
 
 def serve():
+    ctl.end_turn = session.end_turn
     try:
-        _serve_loop()
+        ctl.run(session.execute,session.cleanup)
     finally:
-        try:
-            overlay_stop()
-        except Exception:
-            pass
-
-
-def _serve_loop():
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except Exception as exc:
-            out({"ok": False, "error": f"bad request: {exc}"})
-            continue
-        if req.get("command") in ("shutdown", "exit"):
-            try:
-                overlay_stop()
-            except Exception:
-                pass
-            out({"ok": True, "bye": True})
-            return
-        out(handle(req.get("command"), req.get("args")))
-        if req.get("command") == "act" and isinstance(req.get("args"), dict):
-            pass
+        session.close()
 
 
 import atexit
@@ -1572,7 +1634,10 @@ def main():
     except Exception as exc:
         out({"ok": False, "error": f"invalid json args: {exc}"})
         sys.exit(1)
-    res = handle(command, args)
+    if command not in ('ping','info','screenshot','window','log','ocr'):
+        res = {'ok':False,'error':'Actions require the Pi session service'}
+    else:
+        res = session.execute(command,args)
     out(res)
     if res.get("ok") is False:
         sys.exit(1)
@@ -1580,3 +1645,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

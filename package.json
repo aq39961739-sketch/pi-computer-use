@@ -1,7 +1,7 @@
 {
   "name": "pi-computer-use",
-  "version": "0.1.0",
-  "description": "ChatGPT-style computer use for Pi on Windows: batch desktop actions with a screenshot, OCR text clicking, coordinate grid, and a visual activity indicator.",
+  "version": "2.0.13",
+  "description": "Windows computer use for Pi: supervised desktop actions, frame and UIA references, a dedicated browser, takeover and an in-memory replay panel.",
   "type": "module",
   "license": "MIT",
   "keywords": ["pi-package", "computer-use", "windows", "automation", "gui", "ocr", "pi-extension"],
@@ -9,7 +9,15 @@
     "extensions": ["./src/computer-use.ts"]
   },
   "files": [
-    "src",
+    "src/*.py",
+    "src/*.ts",
+    "src/settings.json",
+    "docs",
+    "requirements.txt",
+    "setup.ps1",
+    "setup.cmd",
+    "tests/*.py",
+    "tests/*.mjs",
     "README.md",
     "LICENSE"
   ],
@@ -18,7 +26,10 @@
   },
   "os": ["win32"],
   "scripts": {
+    "test": "python -B -m unittest discover -s tests",
+    "test:pi": "node tests/pi-smoke.mjs",
     "preview": "python src/overlay.py --preview",
     "info": "python src/gui.py info"
   }
 }
+
