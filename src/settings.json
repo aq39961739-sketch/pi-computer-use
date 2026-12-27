@@ -1,0 +1,12 @@
+{
+  "overlay": {
+    "enabled": true,
+    "border": true,
+    "borderColor": "#22d3ee",
+    "borderColor2": "#a78bfa",
+    "cursor": true,
+    "cursorColor": "#22d3ee",
+    "label": "Pi 正在操作",
+    "durationMs": 4000
+  }
+}
