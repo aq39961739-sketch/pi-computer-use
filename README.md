@@ -63,16 +63,18 @@ cp -r pi-computer-use ~/.pi/agent/extensions/
 
 直接跟 Pi 说你要做什么，比如：
 
-> 打开巨量Max，看现在消耗最高的账户是哪个
+> 帮我把桌面上的数据整理一下：打开记事本，把"本周待办"三条记下来，然后保存成 to-do.txt
 
 Pi 会发起类似 `computer_act` 的调用：
 
 ```json
 {
   "steps": [
-    { "type": "window", "action": "focus", "target": "巨量Max" },
+    { "type": "window", "action": "focus", "target": "记事本" },
     { "type": "wait_idle", "stable_ms": 300 },
-    { "type": "click_text", "text": "消耗", "index": 0 }
+    { "type": "type", "text": "1. 写周报\n2. 交报销\n3. 约客户", "press_enter": true },
+    { "type": "key", "keys": "ctrl+s" },
+    { "type": "wait_for", "text": "保存" }
   ],
   "grid": true,
   "max_dim": 1400
@@ -99,7 +101,7 @@ Pi 会发起类似 `computer_act` 的调用：
 | move / drag / scroll | `{"type":"scroll","direction":"down","amount":5,"x":600,"y":400}` |
 | type | `{"type":"type","text":"你好","press_enter":true}` |
 | key | `{"type":"key","keys":"ctrl+s"}` 或 `["ctrl+a","delete"]` |
-| window | `{"type":"window","action":"maximize","target":"巨量Max"}` |
+| window | `{"type":"window","action":"maximize","target":"记事本"}` |
 | wait | `{"type":"wait","ms":300}` |
 | wait_for | `{"type":"wait_for","text":"加载完成","timeout_ms":3000}` |
 | wait_idle | `{"type":"wait_idle","stable_ms":300}` |
